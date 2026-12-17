@@ -2,6 +2,9 @@
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/function/encoding_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -57,12 +60,26 @@ static unique_ptr<FunctionData> DuckDBEncodingsBind(ClientContext &context, Tabl
 
 static unique_ptr<GlobalTableFunctionState> DuckDBEncodingsInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto result = make_uniq<DuckDBEncodingsData>();
-	auto &config = DBConfig::GetConfig(context);
-	for (auto &function_ref : config.GetLoadedEncodedFunctions()) {
-		auto &function = function_ref.get();
-		result->entries.push_back(
-		    {function.GetName(), function.GetLookupBytes(), function.GetBytesPerIteration(), function.map_size});
-	}
+	// UTF-8 is read directly by the CSV reader, all other encodings are scalar functions in system.encodings
+	result->entries.push_back({"utf-8", 1, 1, 0});
+	auto &schema = Catalog::GetSystemCatalog(context).GetSchema(context, Identifier(EncodingFunction::SCHEMA));
+	schema.Scan(context, CatalogType::SCALAR_FUNCTION_ENTRY, [&](CatalogEntry &entry) {
+		if (entry.type != CatalogType::SCALAR_FUNCTION_ENTRY) {
+			return;
+		}
+		auto &functions = entry.Cast<ScalarFunctionCatalogEntry>().functions;
+		auto name = entry.name.GetIdentifierName();
+		idx_t window = 0;
+		if (functions.Size() > 0) {
+			auto property =
+			    functions.GetFunctionByOffset(0)->GetProperties().GetProperty(EncodingFunction::MINIMUM_INPUT_WINDOW_PROPERTY);
+			if (property) {
+				window = property->GetValue<idx_t>();
+			}
+		}
+		auto registered = duckdb_encodings::GetRegisteredEncoding(StringUtil::Lower(name));
+		result->entries.push_back({name, window, registered.max_output_bytes, registered.map_size});
+	});
 	std::sort(result->entries.begin(), result->entries.end(),
 	          [](const EncodingInformation &a, const EncodingInformation &b) { return a.name < b.name; });
 	return std::move(result);
@@ -84,8 +101,7 @@ static void DuckDBEncodingsFunction(ClientContext &context, TableFunctionInput &
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
-	auto &config = loader.GetDatabaseInstance().config;
-	duckdb_encodings::RegistrationEncodedFunctions::RegisterFunctions(config);
+	duckdb_encodings::RegistrationEncodedFunctions::RegisterFunctions(duckdb_encodings::DBConfig(loader));
 
 	loader.RegisterFunction(
 	    TableFunction("duckdb_encodings", {}, DuckDBEncodingsFunction, DuckDBEncodingsBind, DuckDBEncodingsInit));
